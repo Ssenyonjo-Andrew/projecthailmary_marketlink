@@ -5,13 +5,14 @@ MarketLink — SmallLot Buyer Recommendation Card
 User-friendly Streamlit app aligned with Group 3 Report (ENT3152, Advent 2026):
 - Priority customer: SmallLot Tomato Grade-A farmers (ML-I1)
 - Core output: Three-line SMS/WhatsApp message ("past sales, not a promise")
-- Interactive Lot Estimator: Estimates net take-home for a planned delivery (e.g., 120 kg)
+- Interactive Lot Estimator: Estimates net take-home, accepted weight, and timing
 - Guardrails: Excludes buyers with missing or expired live quotes
 
 Run locally:
     streamlit run main.py
 """
 
+from datetime import datetime, timedelta
 import io
 from pathlib import Path
 
@@ -23,8 +24,7 @@ import streamlit as st
 # PAGE CONFIG & CUSTOM CSS
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="MarketLink · Buyer Card",
-    page_icon="🍅",
+    page_title="MarketLink Buyer Card",
     layout="centered",
     initial_sidebar_state="expanded",
 )
@@ -211,8 +211,19 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def format_delay_time(delay_days: float) -> str:
+    days_rounded = max(0, round(float(delay_days)))
+    if days_rounded == 0:
+        return "0 days (on due date)"
+    weeks = days_rounded / 7.0
+    day_label = "day" if days_rounded == 1 else "days"
+    if days_rounded >= 7:
+        return f"~{days_rounded} {day_label} (~{weeks:.1f} wks)"
+    return f"~{days_rounded} {day_label}"
+
+
 # ---------------------------------------------------------------------------
-# DECISION RULE (REPORT SECTION 4.2)
+# DECISION RULE & QUANTITY/TIME EXPECTATIONS (REPORT SECTION 4.2)
 # ---------------------------------------------------------------------------
 def evaluate_buyers(df: pd.DataFrame, quote_valid_map: dict) -> tuple[pd.DataFrame, str]:
     """
@@ -276,48 +287,93 @@ def evaluate_buyers(df: pd.DataFrame, quote_valid_map: dict) -> tuple[pd.DataFra
     return eligible, last_week
 
 
-def format_three_line_message(eligible: pd.DataFrame, last_week: str) -> str:
+def compute_lot_expectations(
+    eligible: pd.DataFrame,
+    planned_kg: float,
+    dispatch_dt: datetime,
+) -> pd.DataFrame:
+    """Run background expectations for tomato quantity and payout timing."""
     if eligible.empty:
+        return eligible.copy()
+
+    out = eligible.copy()
+    qty = max(float(planned_kg), 0.0)
+    out["planned_kg"] = qty
+    out["expected_accepted_kg"] = qty * (out["mean_acceptance_pct"] / 100.0)
+    out["expected_rejected_kg"] = qty - out["expected_accepted_kg"]
+    out["expected_net_ugx"] = qty * out["mean_net_per_kg"]
+    out["expected_delay_rounded"] = out["mean_delay_days"].round().astype(int)
+    out["expected_payout_weeks"] = out["mean_delay_days"] / 7.0
+    out["est_payout_date"] = out["expected_delay_rounded"].apply(
+        lambda d: (dispatch_dt + timedelta(days=int(d))).strftime("%a %d %b")
+    )
+    out["timing_summary"] = out.apply(
+        lambda r: f"{format_delay_time(r['mean_delay_days'])} (est. {r['est_payout_date']})",
+        axis=1,
+    )
+    return out
+
+
+def format_three_line_message(
+    expectations: pd.DataFrame,
+    last_week: str,
+    planned_kg: float,
+    dispatch_dt: datetime,
+) -> str:
+    if expectations.empty:
         return (
             f"Past SmallLot grade-A sales, not a promise. Last week in the file: {last_week}.\n"
             "No buyers currently have a valid live quote. Please verify buyer terms before dispatch."
         )
 
-    header = f"Past SmallLot grade-A sales, not a promise. Last week in the file: {last_week}."
+    qty_label = f"{planned_kg:g} kg"
+    dispatch_label = dispatch_dt.strftime("%d %b %Y, %H:%M")
+    header = (
+        f"For {qty_label} tomatoes (dispatch {dispatch_label}; past SmallLot grade-A sales, not a promise · through {last_week}):"
+    )
     lines = [header]
 
-    top_net = eligible.iloc[0]["mean_net_per_kg"]
-    top_delay = eligible.iloc[0]["mean_delay_days"]
+    top_net = expectations.iloc[0]["mean_net_per_kg"]
+    top_delay = expectations.iloc[0]["mean_delay_days"]
 
-    for i, row in eligible.iterrows():
+    for i, row in expectations.iterrows():
         b = row["buyer_id"]
+        est_total = round(row["expected_net_ugx"])
         net_kg = round(row["mean_net_per_kg"])
         acc = round(row["mean_acceptance_pct"])
         delay = round(row["mean_delay_days"])
+        weeks = row["expected_payout_weeks"]
+        est_date = row["est_payout_date"]
         day_word = "day" if delay == 1 else "days"
+
+        time_part = (
+            f"~{delay} {day_word} (~{weeks:.1f} wks, est. {est_date})"
+            if delay >= 7
+            else f"~{delay} {day_word} (est. {est_date})"
+        )
 
         if i == 0:
             line = (
-                f"{b}: kept about UGX {net_kg:,} per kg delivered after transport · "
-                f"about {acc}% accepted · about {delay} {day_word} late"
+                f"{b}: ~UGX {est_total:,} net (~UGX {net_kg:,}/kg delivered) · "
+                f"~{acc}% accepted · pay in {time_part}"
             )
         else:
             line = (
-                f"{b}: kept about UGX {net_kg:,} · "
-                f"about {acc}% accepted · about {delay} {day_word} late"
+                f"{b}: ~UGX {est_total:,} net (~UGX {net_kg:,}/kg) · "
+                f"~{acc}% accepted · pay in {time_part}"
             )
 
         if row["tag"]:
             line += f" · {row['tag']}"
         elif abs(row["mean_net_per_kg"] - top_net) <= 10 and (delay - top_delay) >= 4:
-            line += f" (same net as {eligible.iloc[0]['buyer_id']}, but a week later)"
+            line += f" (same net as {expectations.iloc[0]['buyer_id']}, but paid later)"
 
         lines.append(line)
 
-    best_b = eligible.iloc[0]["best_net_buyer"]
-    steady_b = eligible.iloc[0]["steadier_buyer"]
+    best_b = expectations.iloc[0]["best_net_buyer"]
+    steady_b = expectations.iloc[0]["steadier_buyer"]
     if steady_b and steady_b != best_b:
-        footer = f"Choose {best_b} for the best past net, or {steady_b} if you need the money on time."
+        footer = f"Choose {best_b} for best past net, or {steady_b} if you need steady/timely cash."
     else:
         footer = f"Choose {best_b} for the best past net after transport."
 
@@ -326,10 +382,10 @@ def format_three_line_message(eligible: pd.DataFrame, last_week: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# SIDEBAR — SIMPLE CONTROLS
+# SIDEBAR — WORKBOOK & GUARDRAILS
 # ---------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("## 🍅 MarketLink")
+    st.markdown("## MarketLink")
     st.caption("SmallLot Tomato Grade A · Cooperative Branch Tool")
 
     default_df, default_name = try_load_default()
@@ -345,7 +401,7 @@ with st.sidebar:
     else:
         uploaded = st.file_uploader("Upload MarketLink_Exam_Data.xlsx", type=["xlsx", "xls", "csv"])
         if uploaded is None:
-            st.info("👈 Upload `MarketLink_Exam_Data.xlsx` to start.")
+            st.info("Upload `MarketLink_Exam_Data.xlsx` to start.")
             st.stop()
         df_raw = (
             read_csv_bytes(uploaded.read())
@@ -356,18 +412,7 @@ with st.sidebar:
     df = prepare(df_raw)
 
     st.divider()
-    st.markdown("### 1. Planned Harvest (Optional)")
-    planned_kg = st.slider(
-        "How many kg are you planning to deliver?",
-        min_value=50,
-        max_value=200,
-        value=120,
-        step=5,
-        help="Used below to estimate your total take-home cash for this delivery.",
-    )
-
-    st.divider()
-    st.markdown("### 2. Live Quote Check (Guardrail)")
+    st.markdown("### Live Quote Check (Guardrail)")
     st.caption("Turn off any buyer whose quote is missing or expired today:")
     quote_valid_map = {}
     for b in BUYERS:
@@ -380,28 +425,58 @@ with st.sidebar:
 st.markdown(
     """
     <div class="hero-banner">
-        <h1>🍅 MarketLink Buyer Card</h1>
-        <p>Compare what buyers actually left farmers after transport and rejections — before you dispatch.</p>
+        <h1>MarketLink Buyer Card</h1>
+        <p>Enter tomato quantity and dispatch time to calculate expected take-home cash, payout timing, and the farmer message.</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
+# Quantity & Time Inputs (run expectations & message calculation automatically)
+st.markdown("### Enter Tomatoes to Sell & Dispatch Time")
+col_num, col_slide, col_time = st.columns([1.1, 1.5, 1.2])
+with col_num:
+    planned_kg = st.number_input(
+        "Amount of tomatoes (kg)",
+        min_value=1.0,
+        max_value=5000.0,
+        value=120.0,
+        step=5.0,
+        help="Enter how many kg of Grade-A tomatoes you plan to sell.",
+    )
+with col_slide:
+    slider_val = st.slider(
+        "Quick adjust amount (50–200 kg)",
+        min_value=50,
+        max_value=200,
+        value=int(planned_kg) if 50 <= planned_kg <= 200 else 120,
+        step=5,
+    )
+    if slider_val != int(planned_kg) and 50 <= planned_kg <= 200:
+        planned_kg = float(slider_val)
+with col_time:
+    now_dt = datetime.now()
+    dispatch_date = st.date_input("Dispatch date", value=now_dt.date())
+    dispatch_time = st.time_input("Dispatch time", value=now_dt.time().replace(microsecond=0))
+    dispatch_dt = datetime.combine(dispatch_date, dispatch_time)
+
+# Background calculation for eligible buyers, quantity expectations, and timing
 eligible, last_week = evaluate_buyers(df, quote_valid_map)
-card_text = format_three_line_message(eligible, last_week)
+expectations = compute_lot_expectations(eligible, planned_kg, dispatch_dt)
+card_text = format_three_line_message(expectations, last_week, planned_kg, dispatch_dt)
 
 # 1. Phone Preview of the Short Farmer Message
-st.subheader("1. Short Message Sent to Farmer")
-st.caption("Designed for SMS or WhatsApp — easy to read on any phone without charts.")
+st.subheader("1. Farmer Message ")
+st.caption("Updates automatically with tomato quantity and dispatch time — ready for SMS or WhatsApp.")
 
 st.markdown(
     f"""
     <div class="phone-frame">
         <div class="phone-header">
-            <span>📲 MarketLink Cooperative Alert</span>
-            <span style="font-weight:400; font-size:0.8rem;">SmallLot · Grade A</span>
+            <span>MarketLink Cooperative Alert</span>
+            <span style="font-weight:400; font-size:0.8rem;">{planned_kg:g} kg · {dispatch_dt.strftime("%d %b %H:%M")}</span>
         </div>
-        <div class="sms-bubble">{card_text}<div class="sms-meta">Past sales, not a promise · Verified through {last_week} ✓✓</div></div>
+        <div class="sms-bubble">{card_text}<div class="sms-meta">Past sales, not a promise · Verified through {last_week}</div></div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -410,30 +485,32 @@ st.markdown(
 excluded = [b for b, valid in quote_valid_map.items() if not valid]
 if excluded:
     st.warning(
-        f"⚠️ **Guardrail Active:** **{', '.join(excluded)}** hidden because live quote terms are missing or expired."
+        f"**Guardrail Active:** **{', '.join(excluded)}** hidden because live quote terms are missing or expired."
     )
 
-with st.expander("📋 Copy plain-text message for SMS / WhatsApp"):
+with st.expander("Copy plain-text message for SMS / WhatsApp"):
     st.code(card_text, language=None)
 
 
-# 2. Visual Side-by-Side Buyer Cards for the Planned Delivery
+# 2. Visual Side-by-Side Buyer Expectations for the Entered Tomato Amount & Time
 st.divider()
-st.subheader(f"2. What This Means for Your {planned_kg} kg Delivery")
+st.subheader(f"2. Expected Outcomes for {planned_kg:g} kg (Dispatch {dispatch_dt.strftime('%a %d %b, %H:%M')})")
 st.caption(
-    "Based on past SmallLot Grade-A averages per delivered kg. Confirm live terms before dispatch."
+    "Computed from historical SmallLot Grade-A net return per delivered kg, acceptance %, and payment delay."
 )
 
-if eligible.empty:
+if expectations.empty:
     st.error("No eligible buyers available. Please enable at least one valid live quote in the sidebar.")
 else:
-    cols = st.columns(len(eligible))
-    for idx, (_, row) in enumerate(eligible.iterrows()):
+    cols = st.columns(len(expectations))
+    for idx, (_, row) in enumerate(expectations.iterrows()):
         b = row["buyer_id"]
         net_per_kg = row["mean_net_per_kg"]
-        est_total_net = net_per_kg * planned_kg
+        est_total_net = row["expected_net_ugx"]
+        exp_acc_kg = row["expected_accepted_kg"]
+        exp_rej_kg = row["expected_rejected_kg"]
         acc_pct = row["mean_acceptance_pct"]
-        delay_days = row["mean_delay_days"]
+        timing_str = row["timing_summary"]
         on_time_cnt = int(row["on_time_count"])
         total_del = int(row["deliveries"])
         tag = row["tag"]
@@ -442,10 +519,10 @@ else:
         badge_html = '<span class="badge-amber">Higher price · Slow pay</span>'
         if "Best past net" in tag:
             card_class += " best"
-            badge_html = '<span class="badge-green">🏆 Best past net</span>'
+            badge_html = '<span class="badge-green">Best past net</span>'
         elif "Steadier cash" in tag:
             card_class += " steady"
-            badge_html = '<span class="badge-blue">⚡ Steadier cash</span>'
+            badge_html = '<span class="badge-blue">Steadier cash</span>'
 
         with cols[idx]:
             st.markdown(
@@ -455,14 +532,14 @@ else:
                         <span style="font-size:1.25rem; font-weight:800; color:#111827;">Buyer {b}</span>
                         {badge_html}
                     </div>
-                    <div style="font-size:0.82rem; color:#4b5563;">Est. kept after transport ({planned_kg} kg)</div>
+                    <div style="font-size:0.82rem; color:#4b5563;">Est. net after transport ({planned_kg:g} kg)</div>
                     <div style="font-size:1.4rem; font-weight:700; color:#1b5e20; margin:2px 0 8px 0;">
                         UGX {est_total_net:,.0f}
                     </div>
                     <div style="font-size:0.85rem; color:#374151; line-height:1.55;">
                         • <b>UGX {net_per_kg:,.0f}</b> per delivered kg<br>
-                        • <b>{acc_pct:.1f}%</b> accepted on average<br>
-                        • <b>{delay_days:.1f} days</b> avg delay ({on_time_cnt}/{total_del} on time)
+                        • ~<b>{exp_acc_kg:.1f} kg</b> accepted (<b>{acc_pct:.1f}%</b>) · ~{exp_rej_kg:.1f} kg rejected<br>
+                        • Payout timing: <b>{timing_str}</b> ({on_time_cnt}/{total_del} on time)
                     </div>
                 </div>
                 """,
@@ -474,7 +551,7 @@ else:
 st.divider()
 st.subheader("3. Supporting Evidence & Audit Trail")
 
-with st.expander("🔍 See Why High Price ≠ Highest Cash (ML055 vs ML078)"):
+with st.expander("Why High Price != Highest Cash (ML055 vs ML078)"):
     st.write(
         "Two real SmallLot records from the workbook show why comparing quoted price alone can mislead a farmer:"
     )
@@ -490,7 +567,7 @@ with st.expander("🔍 See Why High Price ≠ Highest Cash (ML055 vs ML078)"):
                     <span style="color:#92400e; font-size:0.85rem;">High quoted price, long wait</span>
                     <hr style="margin:8px 0;">
                     • Quoted price: <b>UGX {r55['price_per_accepted_kg_ugx']:,.0f}/kg</b><br>
-                    • Delivered: {r55['delivered_kg']:.0f} kg → Accepted: <b>{r55['accepted_kg']:.0f} kg</b> (31 kg rejected)<br>
+                    • Delivered: {r55['delivered_kg']:.0f} kg -> Accepted: <b>{r55['accepted_kg']:.0f} kg</b> (31 kg rejected)<br>
                     • Transport: UGX {r55['transport_cost_ugx']:,.0f}<br>
                     • Kept per delivered kg: <b>UGX {r55['net_per_delivered_kg']:,.0f}</b><br>
                     • Payment delay: <b>{r55['payment_delay_days']:.0f} days late</b>
@@ -506,7 +583,7 @@ with st.expander("🔍 See Why High Price ≠ Highest Cash (ML055 vs ML078)"):
                     <span style="color:#166534; font-size:0.85rem;">Lower quoted price, paid on time</span>
                     <hr style="margin:8px 0;">
                     • Quoted price: <b>UGX {r78['price_per_accepted_kg_ugx']:,.0f}/kg</b><br>
-                    • Delivered: {r78['delivered_kg']:.0f} kg → Accepted: <b>{r78['accepted_kg']:.0f} kg</b> (only 1 kg rejected)<br>
+                    • Delivered: {r78['delivered_kg']:.0f} kg -> Accepted: <b>{r78['accepted_kg']:.0f} kg</b> (only 1 kg rejected)<br>
                     • Transport: UGX {r78['transport_cost_ugx']:,.0f}<br>
                     • Kept per delivered kg: <b>UGX {r78['net_per_delivered_kg']:,.0f}</b><br>
                     • Payment delay: <b>0 days (paid on due date)</b>
@@ -515,7 +592,7 @@ with st.expander("🔍 See Why High Price ≠ Highest Cash (ML055 vs ML078)"):
                 unsafe_allow_html=True,
             )
 
-with st.expander("📊 Full SmallLot Grade-A Buyer Comparison Table (Table 2)"):
+with st.expander("Full SmallLot Grade-A Buyer Comparison Table (Table 2)"):
     all_smalllot, _ = evaluate_buyers(df, {b: True for b in BUYERS})
     tbl = all_smalllot[
         [
@@ -572,12 +649,12 @@ with st.expander("📊 Full SmallLot Grade-A Buyer Comparison Table (Table 2)"):
         hide_index=True,
     )
 
-with st.expander("ℹ️ How the Recommendation Rule Works & Important Limits"):
+with st.expander("How the Recommendation Rule Works & Important Limits"):
     st.markdown(
         """
 - **Scope:** SmallLot Tomato Grade-A deliveries only (90 records across 15 farmers, W1–W12).
 - **Formula:** `Net per delivered kg = (accepted_kg × price − transport_cost) ÷ delivered_kg`, averaged equally across deliveries.
-- **Tags:** **Best past net** goes to the highest mean net/kg (`B3`); **Steadier cash** goes to the lowest mean delay among buyers with ≥ 90% acceptance (`B1`).
+- **Tags:** **Best past net** goes to the highest mean net/kg (`B3`); **Steadier cash** goes to the lowest mean delay among buyers with >= 90% acceptance (`B1`).
 - **Limits:** Past averages are not a guarantee, and net after transport excludes farm labour, inputs, and storage. Always verify live buyer quotes before dispatch.
         """
     )
